@@ -17,9 +17,6 @@
  */
 package de.fraunhofer.iosb.ilt.sensorthingsimporter.validator;
 
-import static de.fraunhofer.iosb.ilt.frostclient.models.SensorThingsV11Sensing.EP_PHENOMENONTIME;
-import static de.fraunhofer.iosb.ilt.frostclient.models.SensorThingsV11Sensing.EP_RESULT;
-
 import de.fraunhofer.iosb.ilt.configurable.annotations.ConfigurableField;
 import de.fraunhofer.iosb.ilt.configurable.editor.EditorBoolean;
 import de.fraunhofer.iosb.ilt.frostclient.SensorThingsService;
@@ -27,8 +24,12 @@ import de.fraunhofer.iosb.ilt.frostclient.dao.Dao;
 import de.fraunhofer.iosb.ilt.frostclient.exception.ServiceFailureException;
 import de.fraunhofer.iosb.ilt.frostclient.model.Entity;
 import de.fraunhofer.iosb.ilt.frostclient.model.ModelRegistry;
+import de.fraunhofer.iosb.ilt.frostclient.model.property.EntityPropertyMain;
+import de.fraunhofer.iosb.ilt.frostclient.model.property.NavigationPropertyEntity;
+import de.fraunhofer.iosb.ilt.frostclient.model.property.NavigationPropertyEntitySet;
 import de.fraunhofer.iosb.ilt.frostclient.models.SensorThingsV11MultiDatastream;
 import de.fraunhofer.iosb.ilt.frostclient.models.SensorThingsV11Sensing;
+import de.fraunhofer.iosb.ilt.frostclient.models.SensorThingsV20Core;
 import de.fraunhofer.iosb.ilt.frostclient.models.ext.TimeValue;
 import de.fraunhofer.iosb.ilt.sensorthingsimporter.ImportException;
 import de.fraunhofer.iosb.ilt.sensorthingsimporter.ObservationUploader;
@@ -63,8 +64,15 @@ public class ValidatorByPhenTime implements Validator {
     private ObservationUploader uploader;
 
     private final ThreadLocal<ObsCache> cacheHolder = new ThreadLocal<>();
-    private SensorThingsV11Sensing mdl11;
+    private boolean isVersion2;
+    private SensorThingsV20Core mdl20core;
+    private SensorThingsV11Sensing mdl11core;
     private SensorThingsV11MultiDatastream mdlMds;
+
+    private EntityPropertyMain<Object> epResult;
+    private EntityPropertyMain<TimeValue> epPhenTime;
+    private NavigationPropertyEntity npObservationDatastream;
+    private NavigationPropertyEntitySet npDatastreamObservations;
 
     @Override
     public void init(ObservationUploader uploader) {
@@ -72,8 +80,21 @@ public class ValidatorByPhenTime implements Validator {
         try {
             final SensorThingsService service = uploader.getService();
             final ModelRegistry mr = service.getModelRegistry();
-            mdl11 = mr.getModel(SensorThingsV11Sensing.class);
-            mdlMds = mr.getModel(SensorThingsV11MultiDatastream.class);
+            isVersion2 = mr.hasModel(SensorThingsV20Core.class);
+            if (isVersion2) {
+                mdl20core = mr.getModel(SensorThingsV20Core.class);
+                epResult = SensorThingsV20Core.EP_RESULT;
+                epPhenTime = SensorThingsV20Core.EP_PHENOMENONTIME;
+                npObservationDatastream = mdl20core.npObservationDatastream;
+                npDatastreamObservations = mdl20core.npDatastreamObservations;
+            } else {
+                mdl11core = mr.getModel(SensorThingsV11Sensing.class);
+                epResult = SensorThingsV11Sensing.EP_RESULT;
+                epPhenTime = SensorThingsV11Sensing.EP_PHENOMENONTIME;
+                npObservationDatastream = mdl11core.npObservationDatastream;
+                npDatastreamObservations = mdl11core.npDatastreamObservations;
+                mdlMds = mr.getModel(SensorThingsV11MultiDatastream.class);
+            }
         } catch (MalformedURLException ex) {
             throw new ImportException(ex);
         }
@@ -149,7 +170,7 @@ public class ValidatorByPhenTime implements Validator {
             }
         }
         if (ds != null) {
-            return ds.dao(mdl11.npDatastreamObservations);
+            return ds.dao(npDatastreamObservations);
         }
         if (mds != null) {
             return mds.dao(mdlMds.npMultidatastreamObservations);
@@ -166,28 +187,28 @@ public class ValidatorByPhenTime implements Validator {
 
     private void addToCache(Entity obs) {
         if (cacheObservations) {
-            getCache().put(obs.getProperty(EP_PHENOMENONTIME), obs);
+            getCache().put(obs.getProperty(epPhenTime), obs);
         }
     }
 
     @Override
     public boolean isValid(Entity obs) throws ImportException {
         try {
-            Entity ds = obs.getProperty(mdl11.npObservationDatastream);
+            Entity ds = obs.getProperty(npObservationDatastream);
             Entity mds = null;
             if (mdlMds != null) {
                 mds = obs.getProperty(mdlMds.npObservationMultidatastream);
             }
             Dao observations = validateCache(ds, mds);
 
-            TimeValue phenomenonTime = obs.getProperty(EP_PHENOMENONTIME);
+            TimeValue phenomenonTime = obs.getProperty(epPhenTime);
             Entity first = getObservation(phenomenonTime, observations);
             if (first == null) {
                 addToCache(obs);
                 return true;
             } else {
-                final Object newResult = obs.getProperty(EP_RESULT);
-                final Object existingResult = first.getProperty(EP_RESULT);
+                final Object newResult = obs.getProperty(epResult);
+                final Object existingResult = first.getProperty(epResult);
                 if (!resultCompare(newResult, existingResult)) {
                     LOGGER.debug("Observation {} with given phenomenonTime {} exists, but result not the same. {} != {} .", first, phenomenonTime, newResult, existingResult);
                     if (update) {

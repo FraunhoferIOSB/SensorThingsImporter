@@ -28,10 +28,19 @@ import de.fraunhofer.iosb.ilt.frostclient.SensorThingsService;
 import de.fraunhofer.iosb.ilt.frostclient.auth.AuthMethod;
 import de.fraunhofer.iosb.ilt.frostclient.exception.ServiceFailureException;
 import de.fraunhofer.iosb.ilt.frostclient.model.Entity;
+import de.fraunhofer.iosb.ilt.frostclient.model.ModelRegistry;
+import de.fraunhofer.iosb.ilt.frostclient.model.property.NavigationPropertyEntity;
+import de.fraunhofer.iosb.ilt.frostclient.models.CommonProperties;
 import de.fraunhofer.iosb.ilt.frostclient.models.SensorThingsV11MultiDatastream;
 import de.fraunhofer.iosb.ilt.frostclient.models.SensorThingsV11Sensing;
+import de.fraunhofer.iosb.ilt.frostclient.models.SensorThingsV20Core;
 import de.fraunhofer.iosb.ilt.frostclient.models.ext.DataArrayDocument;
 import de.fraunhofer.iosb.ilt.frostclient.models.ext.DataArrayValue;
+import de.fraunhofer.iosb.ilt.frostclient.models.ext.DataArrayValue.DaArProperty;
+import de.fraunhofer.iosb.ilt.frostclient.models.ext.JsonArrayDocument;
+import de.fraunhofer.iosb.ilt.frostclient.models.ext.JsonArrayValue;
+import de.fraunhofer.iosb.ilt.frostclient.models.ext.JsonArrayValue.JaArProperty;
+import de.fraunhofer.iosb.ilt.frostclient.models.ext.TimeValue;
 import de.fraunhofer.iosb.ilt.sensorthingsimporter.utils.FrostUtils;
 import java.net.MalformedURLException;
 import java.net.URL;
@@ -83,13 +92,22 @@ public class ObservationUploader implements AnnotatedConfigurable<Object, Object
     private int maxBatch;
 
     private SensorThingsService service;
-    private SensorThingsV11Sensing mdl11;
+    private boolean isVersion2;
+    private SensorThingsV20Core mdl20core;
+    private SensorThingsV11Sensing mdl11core;
     private SensorThingsV11MultiDatastream mdlMds;
     private boolean noAct = false;
+    private NavigationPropertyEntity npObservationDatastream;
 
     private final ThreadLocal<Map<Entity, DataArrayValue>> davMaps = new ThreadLocal<>() {
         @Override
         protected Map<Entity, DataArrayValue> initialValue() {
+            return new HashMap<>();
+        }
+    };
+    private final ThreadLocal<Map<Entity, JsonArrayValue>> javMaps = new ThreadLocal<>() {
+        @Override
+        protected Map<Entity, JsonArrayValue> initialValue() {
             return new HashMap<>();
         }
     };
@@ -114,8 +132,16 @@ public class ObservationUploader implements AnnotatedConfigurable<Object, Object
             }
         }
         service.init();
-        mdl11 = service.getModelRegistry().getModel(SensorThingsV11Sensing.class);
-        mdlMds = service.getModelRegistry().getModel(SensorThingsV11MultiDatastream.class);
+        final ModelRegistry mr = service.getModelRegistry();
+        isVersion2 = mr.hasModel(SensorThingsV20Core.class);
+        if (isVersion2) {
+            mdl20core = mr.getModel(SensorThingsV20Core.class);
+            npObservationDatastream = mdl20core.npObservationDatastream;
+        } else {
+            mdl11core = mr.getModel(SensorThingsV11Sensing.class);
+            npObservationDatastream = mdl11core.npObservationDatastream;
+            mdlMds = mr.getModel(SensorThingsV11MultiDatastream.class);
+        }
         return service;
     }
 
@@ -143,12 +169,20 @@ public class ObservationUploader implements AnnotatedConfigurable<Object, Object
             service.create(obs);
             inserted.incrementAndGet();
         } else if (useDataArrays) {
-            addToDataArray(obs);
+            addToArray(obs);
+        }
+    }
+
+    private void addToArray(Entity observation) throws ServiceFailureException {
+        if (isVersion2) {
+            addToJsonArray(observation);
+        } else {
+            addToDataArray(observation);
         }
     }
 
     private void addToDataArray(Entity observation) throws ServiceFailureException {
-        Entity ds = observation.getProperty(mdl11.npObservationDatastream);
+        Entity ds = observation.getProperty(npObservationDatastream);
         if (ds == null && mdlMds != null) {
             ds = observation.getProperty(mdlMds.npObservationMultidatastream);
         }
@@ -163,18 +197,50 @@ public class ObservationUploader implements AnnotatedConfigurable<Object, Object
         }
     }
 
+    private void addToJsonArray(Entity observation) throws ServiceFailureException {
+        Entity ds = observation.getProperty(npObservationDatastream);
+        if (ds == null) {
+            throw new IllegalArgumentException("Observation must have a (Multi)Datastream.");
+        }
+        findJsonArrayValue(ds, observation)
+                .addObservation(observation);
+        long newqueue = queued.incrementAndGet();
+        if (newqueue >= maxBatch) {
+            sendJsonArray();
+        }
+    }
+
     private DataArrayValue findDataArrayValue(Entity ds, Entity o) {
         final Map<Entity, DataArrayValue> davMap = davMaps.get();
         DataArrayValue dav = davMap.get(ds);
         if (dav == null) {
-            dav = new DataArrayValue(ds, getDefinedProperties(o));
+            dav = new DataArrayValue(ds, getDataArrayProperties(o));
             activeDatastreams.add(ds);
             davMap.put(ds, dav);
         }
         return dav;
     }
 
-    public long sendDataArray() throws ServiceFailureException {
+    private JsonArrayValue findJsonArrayValue(Entity ds, Entity o) {
+        final Map<Entity, JsonArrayValue> javMap = javMaps.get();
+        JsonArrayValue jav = javMap.get(ds);
+        if (jav == null) {
+            jav = new JsonArrayValue(ds, getJsonArrayProperties(o));
+            activeDatastreams.add(ds);
+            javMap.put(ds, jav);
+        }
+        return jav;
+    }
+
+    public long sendArray() throws ServiceFailureException {
+        if (isVersion2) {
+            return sendJsonArray();
+        } else {
+            return sendDataArray();
+        }
+    }
+
+    private long sendDataArray() throws ServiceFailureException {
         final Map<Entity, DataArrayValue> davMap = davMaps.get();
         Set<Entity> sentDatastreams = davMap.keySet();
         if (!noAct && !davMap.isEmpty()) {
@@ -198,6 +264,30 @@ public class ObservationUploader implements AnnotatedConfigurable<Object, Object
         return inserted.get();
     }
 
+    private long sendJsonArray() throws ServiceFailureException {
+        final Map<Entity, JsonArrayValue> javMap = javMaps.get();
+        Set<Entity> sentDatastreams = javMap.keySet();
+        if (!noAct && !javMap.isEmpty()) {
+            JsonArrayDocument jad = new JsonArrayDocument();
+            jad.getValue().addAll(javMap.values());
+            List<String> locations = jad.create(service);
+            long error = locations.stream().filter(
+                    location -> location.startsWith("error")).count();
+            if (error > 0) {
+                Optional<String> first = locations.stream().filter(location -> location.startsWith("error")).findFirst();
+                LOGGER.warn("Failed to insert {} Observations. First error: {}", error, first);
+            }
+            long nonError = locations.size() - error;
+            inserted.addAndGet(nonError);
+        }
+        queued.set(0);
+        if (!sentDatastreams.isEmpty() && !activeDatastreams.removeAll(sentDatastreams)) {
+            LOGGER.error("Datastream not registered!");
+        }
+        javMap.clear();
+        return inserted.get();
+    }
+
     public void delete(List<Entity> entities, int threads) throws ServiceFailureException {
         deleted.addAndGet(entities.size());
         new FrostUtils(entities.get(0).getService()).delete(entities, threads);
@@ -215,23 +305,45 @@ public class ObservationUploader implements AnnotatedConfigurable<Object, Object
         return activeDatastreams.contains(entity);
     }
 
-    private Set<DataArrayValue.DaArProperty> getDefinedProperties(Entity o) {
-        Set<DataArrayValue.DaArProperty> value = new HashSet<>();
-        value.add(DataArrayValue.DaArProperty.Result);
+    private Set<DaArProperty> getDataArrayProperties(Entity o) {
+        Set<DaArProperty> value = new HashSet<>();
+        value.add(DaArProperty.Result);
         if (o.isSetProperty(SensorThingsV11Sensing.EP_PHENOMENONTIME)) {
-            value.add(DataArrayValue.DaArProperty.PhenomenonTime);
+            value.add(DaArProperty.PhenomenonTime);
         }
         if (o.isSetProperty(SensorThingsV11Sensing.EP_RESULTTIME)) {
-            value.add(DataArrayValue.DaArProperty.ResultTime);
+            value.add(DaArProperty.ResultTime);
         }
         if (o.isSetProperty(SensorThingsV11Sensing.EP_RESULTQUALITY)) {
-            value.add(DataArrayValue.DaArProperty.ResultQuality);
+            value.add(DaArProperty.ResultQuality);
         }
         if (o.isSetProperty(SensorThingsV11Sensing.EP_PARAMETERS)) {
-            value.add(DataArrayValue.DaArProperty.Parameters);
+            value.add(DaArProperty.Parameters);
         }
         if (o.isSetProperty(SensorThingsV11Sensing.EP_VALIDTIME)) {
-            value.add(DataArrayValue.DaArProperty.ValidTime);
+            value.add(DaArProperty.ValidTime);
+        }
+        return value;
+    }
+
+    private Set<JaArProperty> getJsonArrayProperties(Entity o) {
+        Set<JsonArrayValue.JaArProperty> value = new HashSet<>();
+        value.add(JaArProperty.Result);
+        if (o.isSetProperty(SensorThingsV11Sensing.EP_PHENOMENONTIME)) {
+            TimeValue phenTime = o.getProperty(SensorThingsV20Core.EP_PHENOMENONTIME);
+            value.add(JaArProperty.PhenomenonTimeStart);
+            if (phenTime.isInterval()) {
+                value.add(JaArProperty.PhenomenonTimeEnd);
+            }
+        }
+        if (o.isSetProperty(SensorThingsV20Core.EP_RESULTTIME)) {
+            value.add(JaArProperty.ResultTime);
+        }
+        if (o.isSetProperty(CommonProperties.EP_PROPERTIES)) {
+            value.add(JaArProperty.Properties);
+        }
+        if (o.isSetProperty(SensorThingsV20Core.EP_VALIDTIME)) {
+            value.add(JaArProperty.ValidTime);
         }
         return value;
     }

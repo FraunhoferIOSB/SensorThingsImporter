@@ -19,6 +19,8 @@ package de.fraunhofer.iosb.ilt.sensorthingsimporter.records;
 
 import de.fraunhofer.iosb.ilt.configurable.AnnotatedConfigurable;
 import de.fraunhofer.iosb.ilt.configurable.annotations.ConfigurableField;
+import de.fraunhofer.iosb.ilt.configurable.editor.EditorClass;
+import de.fraunhofer.iosb.ilt.configurable.editor.EditorList;
 import de.fraunhofer.iosb.ilt.configurable.editor.EditorString;
 import de.fraunhofer.iosb.ilt.frostclient.SensorThingsService;
 import de.fraunhofer.iosb.ilt.frostclient.exception.Exceptions;
@@ -27,11 +29,17 @@ import de.fraunhofer.iosb.ilt.frostclient.exception.StatusCodeException;
 import de.fraunhofer.iosb.ilt.frostclient.model.Entity;
 import de.fraunhofer.iosb.ilt.frostclient.model.EntityType;
 import de.fraunhofer.iosb.ilt.frostclient.model.ModelRegistry;
+import de.fraunhofer.iosb.ilt.frostclient.model.property.NavigationPropertyAbstract;
+import de.fraunhofer.iosb.ilt.frostclient.model.property.NavigationPropertyEntity;
+import de.fraunhofer.iosb.ilt.frostclient.model.property.NavigationPropertyEntitySet;
+import de.fraunhofer.iosb.ilt.frostclient.utils.StringHelper;
 import de.fraunhofer.iosb.ilt.sensorthingsimporter.ImportException;
 import de.fraunhofer.iosb.ilt.sensorthingsimporter.utils.EntityCache;
 import de.fraunhofer.iosb.ilt.sensorthingsimporter.utils.EntityCache.PropertyExtractor;
 import de.fraunhofer.iosb.ilt.sensorthingsimporter.utils.Translator;
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -62,6 +70,25 @@ public class EntityGenerator implements AnnotatedConfigurable<Object, Object> {
     @EditorString.EdOptsString(lines = 1, dflt = "{id}")
     private String templateCacheKey;
 
+    @ConfigurableField(editor = EditorList.class, optional = true,
+            label = "Links", description = "Entities to link to this Entity.")
+    @EditorList.EdOptsList(editor = EditorClass.class)
+    @EditorClass.EdOptsClass(clazz = LinkedEntity.class)
+    private List<LinkedEntity> links = new ArrayList<>();
+
+    public static class LinkedEntity implements AnnotatedConfigurable<Object, Object> {
+
+        @ConfigurableField(editor = EditorString.class, optional = false,
+                label = "NavLinkName", description = "NavigationLink to fill using the generator.")
+        @EditorString.EdOptsString(lines = 1, dflt = "FeatureTypes")
+        String navLinkName;
+
+        @ConfigurableField(editor = EditorClass.class, optional = false,
+                label = "generator", description = "Entity Generator")
+        @EditorClass.EdOptsClass(clazz = EntityGenerator.class, dfltIsNull = true)
+        private EntityGenerator targetGenerator;
+    }
+
     private SensorThingsService service;
     private EntityType entityType;
     private EntityCache<String> cache;
@@ -77,6 +104,11 @@ public class EntityGenerator implements AnnotatedConfigurable<Object, Object> {
         localIdExtractor = entity -> Translator.fillTemplate(templateCacheKey, entity, Translator.StringType.PLAIN, true);
         nameExtractor = entity -> Translator.fillTemplate(templateCacheKey, entity, Translator.StringType.PLAIN, true);
         cache = new EntityCache<>(localIdExtractor, nameExtractor);
+        if (!StringHelper.isNullOrEmpty(links)) {
+            for (LinkedEntity link : links) {
+                link.targetGenerator.init(service);
+            }
+        }
     }
 
     public Entity getFor(Tuple tuple) {
@@ -96,6 +128,20 @@ public class EntityGenerator implements AnnotatedConfigurable<Object, Object> {
             cachedEntity = cache.get(localId);
             if (cachedEntity != null) {
                 return cachedEntity;
+            }
+            for (LinkedEntity link : links) {
+                NavigationPropertyAbstract np = genEntity.getType().getNavigationProperty(link.navLinkName);
+                if (np instanceof NavigationPropertyEntity npe) {
+                    final Entity target = link.targetGenerator.getFor(tuple);
+                    if (target != null) {
+                        genEntity.setProperty(npe, target.withOnlyPk());
+                    }
+                } else if (np instanceof NavigationPropertyEntitySet npes) {
+                    final Entity target = link.targetGenerator.getFor(tuple);
+                    if (target != null) {
+                        genEntity.addNavigationEntity(npes, target.withOnlyPk());
+                    }
+                }
             }
             service.create(genEntity);
             LOGGER.info("Created {} for filter {}.", genEntity, filter);

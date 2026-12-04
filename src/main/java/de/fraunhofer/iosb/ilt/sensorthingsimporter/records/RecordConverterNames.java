@@ -29,9 +29,13 @@ import de.fraunhofer.iosb.ilt.frostclient.SensorThingsService;
 import de.fraunhofer.iosb.ilt.frostclient.model.Entity;
 import de.fraunhofer.iosb.ilt.frostclient.model.ModelRegistry;
 import de.fraunhofer.iosb.ilt.frostclient.models.SensorThingsV11Sensing;
+import de.fraunhofer.iosb.ilt.frostclient.models.SensorThingsV20Core;
+import de.fraunhofer.iosb.ilt.frostclient.models.SensorThingsV20Core.ObservationBuilder;
 import de.fraunhofer.iosb.ilt.frostclient.models.ext.TimeInstant;
 import de.fraunhofer.iosb.ilt.frostclient.models.ext.TimeInterval;
 import de.fraunhofer.iosb.ilt.frostclient.models.ext.TimeValue;
+import de.fraunhofer.iosb.ilt.frostclient.models.swecommon.AbstractDataComponent;
+import de.fraunhofer.iosb.ilt.frostclient.models.swecommon.simple.Quantity;
 import de.fraunhofer.iosb.ilt.sensorthingsimporter.ImportException;
 import de.fraunhofer.iosb.ilt.sensorthingsimporter.utils.ErrorLog;
 import de.fraunhofer.iosb.ilt.sensorthingsimporter.utils.JsonUtils;
@@ -119,7 +123,9 @@ public class RecordConverterNames implements RecordConverter {
     private String parametersTemplate;
 
     private Pattern patternMissingResult;
-    private SensorThingsV11Sensing mdl11;
+    private boolean isVersion2;
+    private SensorThingsV20Core mdl20core;
+    private SensorThingsV11Sensing mdl11core;
 
     public RecordConverterNames() {
     }
@@ -128,7 +134,13 @@ public class RecordConverterNames implements RecordConverter {
     public void init(SensorThingsService service) throws ImportException {
         patternMissingResult = Pattern.compile(resultMissing);
         final ModelRegistry mr = service.getModelRegistry();
-        mdl11 = mr.getModel(SensorThingsV11Sensing.class);
+        isVersion2 = mr.hasModel(SensorThingsV20Core.class);
+        if (isVersion2) {
+            mdl20core = mr.getModel(SensorThingsV20Core.class);
+        } else {
+            mdl11core = mr.getModel(SensorThingsV11Sensing.class);
+        }
+
         if (dsm != null) {
             dsm.init(service);
         }
@@ -136,6 +148,76 @@ public class RecordConverterNames implements RecordConverter {
 
     @Override
     public List<Entity> convert(Tuple record, ErrorLog errorLog) throws ImportException {
+        if (isVersion2) {
+            return convertV20(record, errorLog);
+        }
+        return convertV11(record, errorLog);
+    }
+
+    private List<Entity> convertV20(Tuple record, ErrorLog errorLog) throws ImportException {
+        Object result;
+        StringBuilder log;
+        String resultString = fillTemplate(colResult, record);
+        if (patternMissingResult.matcher(resultString).matches()) {
+            return Collections.emptyList();
+        }
+        result = parseResult(resultString);
+        if (result == null) {
+            LOGGER.debug("No result found in column {}.", colResult);
+            return Collections.emptyList();
+        }
+
+        Entity datastream = dsm.getDatastreamFor(record, errorLog);
+        if (datastream == null) {
+            LOGGER.debug("No datastream found for column {}", record);
+            return Collections.emptyList();
+        }
+        if (!colUnit.isEmpty()) {
+            String unitFrom = fillTemplate(colUnit, record);
+            if (unitFrom == null) {
+                errorLog.addError("No Unit");
+                return Collections.emptyList();
+            }
+            AbstractDataComponent resultType = mdl20core.editDatastream(datastream)
+                    .getResultType();
+            if (resultType instanceof Quantity qty) {
+                String unitTo = qty.getUom().getSymbol();
+                result = convertResult(unitFrom, unitTo, result);
+                if (result == null) {
+                    LOGGER.error("Failed to convert from {} to {}.", unitFrom, unitTo);
+                    return Collections.emptyList();
+                }
+            }
+        }
+        ObservationBuilder obs = mdl20core.buildObservation()
+                .setResult(result)
+                .setDatastream(datastream);
+        log = new StringBuilder("Result: _").append(result).append("_");
+
+        final TimeValue phenomenonTime = listToTimeObject(colPhenTime, record);
+        obs.setPhenomenonTime(phenomenonTime);
+        log.append(", phenomenonTime: ").append(phenomenonTime);
+
+        if (!colResultTime.isEmpty()) {
+            final TimeInstant resultTime = parseTimeInstant(fillTemplate(colResultTime, record));
+            obs.setResultTime(resultTime);
+            log.append(", resultTime: ").append(resultTime);
+        }
+        if (!colValidTime.isEmpty()) {
+            final TimeInterval validTime = listToTimeObject(colValidTime, record).getInterval();
+            obs.setValidTime(validTime);
+            log.append(", validTime: ").append(validTime);
+        }
+        if (!Utils.isNullOrEmpty(parametersTemplate)) {
+            String filledTemplate = Translator.fillTemplate(parametersTemplate, record, StringType.JSON, false);
+            obs.setProperties(JsonUtils.jsonToProperties(filledTemplate));
+        }
+        LOGGER.trace("{}", log);
+        LOGGER.trace("Record: {}", record);
+        return Arrays.asList(obs.build());
+    }
+
+    private List<Entity> convertV11(Tuple record, ErrorLog errorLog) throws ImportException {
         Object result;
         Entity obs;
         StringBuilder log;
@@ -167,7 +249,7 @@ public class RecordConverterNames implements RecordConverter {
                 return Collections.emptyList();
             }
         }
-        obs = mdl11.newObservation(result, datastream);
+        obs = mdl11core.newObservation(result, datastream);
         log = new StringBuilder("Result: _").append(result).append("_");
 
         final TimeValue phenomenonTime = listToTimeObject(colPhenTime, record);

@@ -33,8 +33,10 @@ import de.fraunhofer.iosb.ilt.frostclient.exception.ServiceFailureException;
 import de.fraunhofer.iosb.ilt.frostclient.exception.StatusCodeException;
 import de.fraunhofer.iosb.ilt.frostclient.model.Entity;
 import de.fraunhofer.iosb.ilt.frostclient.model.ModelRegistry;
+import de.fraunhofer.iosb.ilt.frostclient.model.property.NavigationPropertyEntity;
 import de.fraunhofer.iosb.ilt.frostclient.models.SensorThingsV11MultiDatastream;
 import de.fraunhofer.iosb.ilt.frostclient.models.SensorThingsV11Sensing;
+import de.fraunhofer.iosb.ilt.frostclient.models.SensorThingsV20Core;
 import de.fraunhofer.iosb.ilt.frostclient.utils.StringHelper;
 import de.fraunhofer.iosb.ilt.sensorthingsimporter.scheduler.ImporterScheduler;
 import de.fraunhofer.iosb.ilt.sensorthingsimporter.utils.ChangingStatusLogger;
@@ -140,14 +142,24 @@ public class ImporterWrapper implements AnnotatedConfigurable<SensorThingsServic
     // Don't cache too many observations.
     private long nextSend;
 
-    private SensorThingsV11Sensing mdl11;
+    private boolean isVersion2;
+    private SensorThingsV20Core mdl20core;
+    private SensorThingsV11Sensing mdl11core;
     private SensorThingsV11MultiDatastream mdlMds;
+    private NavigationPropertyEntity npObservationDatastream;
 
     public void init() throws MalformedURLException, ImportException {
         SensorThingsService service = uploader.getService();
         final ModelRegistry mr = service.getModelRegistry();
-        mdl11 = mr.getModel(SensorThingsV11Sensing.class);
-        mdlMds = mr.getModel(SensorThingsV11MultiDatastream.class);
+        isVersion2 = mr.hasModel(SensorThingsV20Core.class);
+        if (isVersion2) {
+            mdl20core = mr.getModel(SensorThingsV20Core.class);
+            npObservationDatastream = mdl20core.npObservationDatastream;
+        } else {
+            mdl11core = mr.getModel(SensorThingsV11Sensing.class);
+            npObservationDatastream = mdl11core.npObservationDatastream;
+            mdlMds = mr.getModel(SensorThingsV11MultiDatastream.class);
+        }
 
         nextSend = validatorBatchSize;
         importer.init(service);
@@ -206,7 +218,7 @@ public class ImporterWrapper implements AnnotatedConfigurable<SensorThingsServic
     private Entity queueObservationsForValidation(List<Entity> observations, Map<Entity, ObservationList> obsPerDs, Entity lastKey) {
         for (Entity observation : observations) {
             try {
-                Entity key = observation.getProperty(mdl11.npObservationDatastream);
+                Entity key = observation.getProperty(npObservationDatastream);
                 if (key == null && mdlMds != null) {
                     key = observation.getProperty(mdlMds.npObservationMultidatastream);
                 }
@@ -316,7 +328,7 @@ public class ImporterWrapper implements AnnotatedConfigurable<SensorThingsServic
 
     private void finaliseSending() {
         try {
-            uploader.sendDataArray();
+            uploader.sendArray();
         } catch (StatusCodeException exc) {
             LOGGER.error("URL: {}", exc.getUrl());
             LOGGER.error("Code: {} {}", exc.getStatusCode(), exc.getStatusMessage());

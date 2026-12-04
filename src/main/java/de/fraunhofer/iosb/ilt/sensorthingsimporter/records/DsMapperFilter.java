@@ -24,9 +24,11 @@ import de.fraunhofer.iosb.ilt.frostclient.SensorThingsService;
 import de.fraunhofer.iosb.ilt.frostclient.exception.ServiceFailureException;
 import de.fraunhofer.iosb.ilt.frostclient.model.Entity;
 import de.fraunhofer.iosb.ilt.frostclient.model.EntitySet;
+import de.fraunhofer.iosb.ilt.frostclient.model.EntityType;
 import de.fraunhofer.iosb.ilt.frostclient.model.ModelRegistry;
 import de.fraunhofer.iosb.ilt.frostclient.models.SensorThingsV11MultiDatastream;
 import de.fraunhofer.iosb.ilt.frostclient.models.SensorThingsV11Sensing;
+import de.fraunhofer.iosb.ilt.frostclient.models.SensorThingsV20Core;
 import de.fraunhofer.iosb.ilt.frostclient.query.Query;
 import de.fraunhofer.iosb.ilt.sensorthingsimporter.ImportException;
 import de.fraunhofer.iosb.ilt.sensorthingsimporter.utils.ErrorLog;
@@ -58,8 +60,9 @@ public class DsMapperFilter implements DatastreamMapper {
     private DatastreamGenerator dsGenerator;
 
     private SensorThingsService service;
-    private SensorThingsV11Sensing mdl11;
-    private SensorThingsV11MultiDatastream mdlMds;
+    private boolean isVersion2;
+    private EntityType etDatastream;
+    private EntityType etMultiDatastream;
 
     public DsMapperFilter() {
     }
@@ -68,8 +71,17 @@ public class DsMapperFilter implements DatastreamMapper {
     public void init(SensorThingsService service) throws ImportException {
         this.service = service;
         final ModelRegistry mr = service.getModelRegistry();
-        mdl11 = mr.getModel(SensorThingsV11Sensing.class);
-        mdlMds = mr.getModel(SensorThingsV11MultiDatastream.class);
+        isVersion2 = mr.hasModel(SensorThingsV20Core.class);
+        if (isVersion2) {
+            SensorThingsV20Core mdl20core = mr.getModel(SensorThingsV20Core.class);
+            etDatastream = mdl20core.etDatastream;
+        } else {
+            SensorThingsV11Sensing mdl11 = mr.getModel(SensorThingsV11Sensing.class);
+            etDatastream = mdl11.etDatastream;
+            if (mr.hasModel(SensorThingsV11MultiDatastream.class)) {
+                etMultiDatastream = mr.getModel(SensorThingsV11MultiDatastream.class).etMultiDatastream;
+            }
+        }
         if (dsGenerator != null) {
             dsGenerator.init(service);
         }
@@ -89,6 +101,9 @@ public class DsMapperFilter implements DatastreamMapper {
 
     @Override
     public Entity getMultiDatastreamFor(Tuple record, ErrorLog errorLog) {
+        if (etMultiDatastream == null) {
+            return null;
+        }
         try {
             String filter = Translator.fillTemplate(filterTemplate, record, StringType.URL, true);
             Entity ds = getMultiDatastreamFor(filter);
@@ -108,7 +123,7 @@ public class DsMapperFilter implements DatastreamMapper {
             // We previously had found nothing. Don't search again.
             return null;
         }
-        Query query = service.query(mdl11.etDatastream).filter(filter);
+        Query query = service.query(etDatastream).filter(filter);
         EntitySet streams = query.list();
         if (streams.size() > 1) {
             LOGGER.error("Found incorrect number of datastreams: {} for filter: {}", streams.size(), filter);
@@ -144,7 +159,7 @@ public class DsMapperFilter implements DatastreamMapper {
         if (mds != null) {
             return mds;
         }
-        Query query = service.query(mdlMds.etMultiDatastream).filter(filter);
+        Query query = service.query(etMultiDatastream).filter(filter);
         EntitySet streams = query.list();
         if (streams.size() != 1) {
             LOGGER.error("Found incorrect number of multiDatastreams: {}", streams.size());

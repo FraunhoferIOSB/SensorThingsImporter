@@ -26,11 +26,14 @@ import de.fraunhofer.iosb.ilt.frostclient.SensorThingsService;
 import de.fraunhofer.iosb.ilt.frostclient.exception.ServiceFailureException;
 import de.fraunhofer.iosb.ilt.frostclient.model.Entity;
 import de.fraunhofer.iosb.ilt.frostclient.model.EntitySet;
+import de.fraunhofer.iosb.ilt.frostclient.model.EntityType;
 import de.fraunhofer.iosb.ilt.frostclient.model.ModelRegistry;
-import de.fraunhofer.iosb.ilt.frostclient.models.SensorThingsV11MultiDatastream;
 import de.fraunhofer.iosb.ilt.frostclient.models.SensorThingsV11Sensing;
+import de.fraunhofer.iosb.ilt.frostclient.models.SensorThingsV20Core;
 import de.fraunhofer.iosb.ilt.frostclient.models.ext.UnitOfMeasurement;
+import de.fraunhofer.iosb.ilt.frostclient.models.swecommon.simple.Quantity;
 import de.fraunhofer.iosb.ilt.frostclient.query.Query;
+import de.fraunhofer.iosb.ilt.frostclient.utils.StringHelper;
 import de.fraunhofer.iosb.ilt.sensorthingsimporter.ImportException;
 import de.fraunhofer.iosb.ilt.sensorthingsimporter.utils.ErrorLog;
 import de.fraunhofer.iosb.ilt.sensorthingsimporter.utils.FrostUtils;
@@ -58,6 +61,11 @@ public class DataStreamGeneratorNames implements DatastreamGenerator {
             label = "ThingGen", description = "Thing Generator")
     @EditorClass.EdOptsClass(clazz = EntityGenerator.class, dfltIsNull = true)
     private EntityGenerator generatorThing;
+
+    @ConfigurableField(editor = EditorClass.class, optional = true,
+            label = "UFoiGen", description = "U-FoI Generator")
+    @EditorClass.EdOptsClass(clazz = EntityGenerator.class, dfltIsNull = true)
+    private EntityGenerator generatorUFoi;
 
     @ConfigurableField(editor = EditorString.class,
             label = "Sensor Filter", description = "A filter that will be used to find the Sensor for the Datastream to create. Example: name eq {nameColumn}")
@@ -90,6 +98,11 @@ public class DataStreamGeneratorNames implements DatastreamGenerator {
     private String templateDescription;
 
     @ConfigurableField(editor = EditorString.class,
+            label = "Definition", description = "The definition")
+    @EditorString.EdOptsString(dflt = "{defColumn}", lines = 1)
+    private String templateDefinition;
+
+    @ConfigurableField(editor = EditorString.class,
             label = "Properties", description = "Template used to generate properties.")
     @EditorString.EdOptsString(lines = 4)
     private String templateProperties;
@@ -117,27 +130,48 @@ public class DataStreamGeneratorNames implements DatastreamGenerator {
     private final Map<String, Entity> cacheThings = new HashMap<>();
     private final Map<String, Entity> cacheSensors = new HashMap<>();
     private final Map<String, Entity> cacheObsProps = new HashMap<>();
+    private final Map<String, Entity> cacheFeatures = new HashMap<>();
 
     private SensorThingsService service;
     private FrostUtils frostUtils;
-    private SensorThingsV11Sensing mdl11;
-    private SensorThingsV11MultiDatastream mdlMds;
+    private boolean isVersion2;
+    private SensorThingsV20Core mdl20core;
+    private SensorThingsV11Sensing mdl11core;
+    private EntityType etFeature;
+    private EntityType etSensor;
+    private EntityType etObsProp;
+    private EntityType etThing;
 
     @Override
     public void init(SensorThingsService service) throws ImportException {
         this.service = service;
         frostUtils = new FrostUtils(service);
         final ModelRegistry mr = service.getModelRegistry();
-        mdl11 = mr.getModel(SensorThingsV11Sensing.class);
-        mdlMds = mr.getModel(SensorThingsV11MultiDatastream.class);
-        if (generatorObsProp != null) {
-            generatorObsProp.init(service);
+
+        isVersion2 = mr.hasModel(SensorThingsV20Core.class);
+        if (isVersion2) {
+            mdl20core = mr.getModel(SensorThingsV20Core.class);
+            etFeature = mdl20core.etFeature;
+            etSensor = mdl20core.etSensor;
+            etObsProp = mdl20core.etObservedProperty;
+            etThing = mdl20core.etThing;
+        } else {
+            mdl11core = mr.getModel(SensorThingsV11Sensing.class);
+            etFeature = mdl11core.etFeatureOfInterest;
+            etSensor = mdl11core.etSensor;
+            etObsProp = mdl11core.etObservedProperty;
+            etThing = mdl11core.etThing;
         }
-        if (generatorSensor != null) {
-            generatorSensor.init(service);
-        }
-        if (generatorThing != null) {
-            generatorThing.init(service);
+
+        initGenerator(generatorObsProp);
+        initGenerator(generatorSensor);
+        initGenerator(generatorThing);
+        initGenerator(generatorUFoi);
+    }
+
+    private void initGenerator(EntityGenerator gen) {
+        if (gen != null) {
+            gen.init(service);
         }
     }
 
@@ -149,20 +183,43 @@ public class DataStreamGeneratorNames implements DatastreamGenerator {
         if (thing == null || sensor == null || obsProp == null) {
             return null;
         }
-        UnitOfMeasurement uom = new UnitOfMeasurement(
-                Translator.fillTemplate(templateUomName, record, StringType.PLAIN, true),
-                Translator.fillTemplate(templateUomSymbol, record, StringType.PLAIN, true),
-                Translator.fillTemplate(templateUomDef, record, StringType.PLAIN, true));
-        String propertiesString = Translator.fillTemplate(templateProperties, record, StringType.JSON, false);
-        Entity ds = mdl11.newDatastream(
-                Translator.fillTemplate(templateName, record, StringType.PLAIN, true),
-                Translator.fillTemplate(templateDescription, record, StringType.PLAIN, true),
-                Translator.fillTemplate(templateObsType, record, StringType.PLAIN, true),
-                uom)
-                .setProperty(EP_PROPERTIES, JsonUtils.jsonToProperties(propertiesString))
-                .setProperty(mdl11.npDatastreamThing, thing)
-                .setProperty(mdl11.npDatastreamSensor, sensor)
-                .setProperty(mdl11.npDatastreamObservedproperty, obsProp);
+        Entity ds;
+        final String name = Translator.fillTemplate(templateName, record, StringType.PLAIN, true);
+        final String propertiesString = Translator.fillTemplate(templateProperties, record, StringType.JSON, false);
+        final String description = Translator.fillTemplate(templateDescription, record, StringType.PLAIN, true);
+        final String definition = Translator.fillTemplate(templateDefinition, record, StringType.PLAIN, true);
+        if (isVersion2) {
+            Entity uFoi = getUFoiFor(record, errorLog);
+            ds = mdl20core.buildDatastream()
+                    .setThing(thing)
+                    .setSensor(sensor)
+                    .addUltimateFoi(uFoi)
+                    .setName(name)
+                    .setDescription(description)
+                    .setDefinition(definition)
+                    .setProperties(JsonUtils.jsonToProperties(propertiesString))
+                    .setResultType(new Quantity()
+                            .setDefinition(obsProp.getSelfLink(false))
+                            .setUom(SensorThingsV20Core.buildUnit()
+                                    .setSymbol(Translator.fillTemplate(templateUomSymbol, record, StringType.PLAIN, true))
+                                    .setLabel(Translator.fillTemplate(templateUomName, record, StringType.PLAIN, true))
+                                    .setCode(Translator.fillTemplate(templateUomDef, record, StringType.PLAIN, true))
+                                    .build()))
+                    .build();
+
+        } else {
+            UnitOfMeasurement uom = new UnitOfMeasurement(
+                    Translator.fillTemplate(templateUomName, record, StringType.PLAIN, true),
+                    Translator.fillTemplate(templateUomSymbol, record, StringType.PLAIN, true),
+                    Translator.fillTemplate(templateUomDef, record, StringType.PLAIN, true));
+            ds = mdl11core.newDatastream(name, description,
+                    Translator.fillTemplate(templateObsType, record, StringType.PLAIN, true),
+                    uom)
+                    .setProperty(EP_PROPERTIES, JsonUtils.jsonToProperties(propertiesString))
+                    .setProperty(mdl11core.npDatastreamThing, thing)
+                    .setProperty(mdl11core.npDatastreamSensor, sensor)
+                    .setProperty(mdl11core.npDatastreamObservedproperty, obsProp);
+        }
         try {
             frostUtils.create(ds);
         } catch (ServiceFailureException ex) {
@@ -171,13 +228,16 @@ public class DataStreamGeneratorNames implements DatastreamGenerator {
         return ds;
     }
 
-    public Entity getThingFor(Tuple record, ErrorLog errorLog) throws ImportException {
-        if (generatorThing != null) {
-            return generatorThing.getFor(record);
+    public Entity getEntityFor(Tuple record, EntityType et, Map<String, Entity> ec, EntityGenerator generator, String filterTemplate, ErrorLog errorLog) throws ImportException {
+        if (generator != null) {
+            return generator.getFor(record);
+        }
+        if (StringHelper.isNullOrEmpty(filterTemplate)) {
+            return null;
         }
         try {
-            String filter = Translator.fillTemplate(filterThing, record, StringType.URL, true);
-            Entity t = getThingFor(filter, errorLog);
+            String filter = Translator.fillTemplate(filterTemplate, record, StringType.URL, true);
+            Entity t = getEntityFor(et, ec, filter, errorLog);
             return t;
         } catch (ServiceFailureException ex) {
             LOGGER.error("Failed to fetch datastream.", ex);
@@ -185,110 +245,46 @@ public class DataStreamGeneratorNames implements DatastreamGenerator {
         }
     }
 
-    public Entity getSensorFor(Tuple record, ErrorLog errorLog) throws ImportException {
-        if (generatorSensor != null) {
-            return generatorSensor.getFor(record);
-        }
-        try {
-            String filter = Translator.fillTemplate(filterSensor, record, StringType.URL, true);
-            Entity s = getSensorFor(filter, errorLog);
-            return s;
-        } catch (ServiceFailureException ex) {
-            LOGGER.error("Failed to fetch datastream.", ex);
-            throw new IllegalArgumentException(ex);
-        }
-    }
-
-    public Entity getObsPropFor(Tuple record, ErrorLog errorLog) throws ImportException {
-        if (generatorObsProp != null) {
-            return generatorObsProp.getFor(record);
-        }
-        try {
-            String filter = Translator.fillTemplate(filterObsProp, record, StringType.URL, true);
-            Entity o = getObsPropFor(filter, errorLog);
-            return o;
-        } catch (ServiceFailureException ex) {
-            LOGGER.error("Failed to fetch datastream.", ex);
-            throw new IllegalArgumentException(ex);
-        }
-    }
-
-    private Entity getThingFor(String filter, ErrorLog errorLog) throws ServiceFailureException, ImportException {
-        Entity t = cacheThings.get(filter);
+    private Entity getEntityFor(EntityType et, Map<String, Entity> ec, String filter, ErrorLog errorLog) throws ServiceFailureException, ImportException {
+        Entity t = ec.get(filter);
         if (t != null) {
             return t;
         }
-        if (cacheThings.containsKey(filter)) {
+        if (ec.containsKey(filter)) {
             // We previously had found nothing. Don't search again.
             return null;
         }
-        Query query = service.query(mdl11.etThing).filter(filter);
+        Query query = service.query(et).filter(filter);
         EntitySet streams = query.list();
         if (streams.size() > 1) {
-            LOGGER.error("Found incorrect number of Things: {} for filter: {}", streams.size(), filter);
-            throw new ImportException("Found incorrect number of Things: " + streams.size() + " for filter: " + filter);
+            LOGGER.error("Found incorrect number of {}: {} for filter: {}", et, streams.size(), filter);
+            throw new ImportException("Found incorrect number of " + et + ": " + streams.size() + " for filter: " + filter);
         } else if (!streams.isEmpty()) {
             t = streams.iterator().next();
             LOGGER.debug("Found {} for filter {}.", t, filter);
         }
         if (t == null) {
-            LOGGER.error("Found no Thing for filter: {}.", filter);
-            errorLog.addError("Thing not found");
+            LOGGER.error("Found no {} for filter: {}.", et, filter);
+            errorLog.addError(et + " not found");
         }
-        cacheThings.put(filter, t);
+        ec.put(filter, t);
         return t;
     }
 
-    private Entity getSensorFor(String filter, ErrorLog errorLog) throws ServiceFailureException, ImportException {
-        Entity s = cacheSensors.get(filter);
-        if (s != null) {
-            return s;
-        }
-        if (cacheSensors.containsKey(filter)) {
-            // We previously had found nothing. Don't search again.
-            return null;
-        }
-        Query query = service.query(mdl11.etSensor).filter(filter);
-        EntitySet streams = query.list();
-        if (streams.size() > 1) {
-            LOGGER.error("Found incorrect number of Sensors: {} for filter: {}", streams.size(), filter);
-            throw new ImportException("Found incorrect number of Sensors: " + streams.size() + " for filter: " + filter);
-        } else if (!streams.isEmpty()) {
-            s = streams.iterator().next();
-            LOGGER.debug("Found {} for filter {}.", s, filter);
-        }
-        if (s == null) {
-            LOGGER.error("Found no Sensor for filter: {}.", filter);
-            errorLog.addError("Sensor not found");
-        }
-        cacheSensors.put(filter, s);
-        return s;
+    public Entity getThingFor(Tuple record, ErrorLog errorLog) throws ImportException {
+        return getEntityFor(record, etThing, cacheThings, generatorThing, filterThing, errorLog);
     }
 
-    private Entity getObsPropFor(String filter, ErrorLog errorLog) throws ServiceFailureException, ImportException {
-        Entity o = cacheObsProps.get(filter);
-        if (o != null) {
-            return o;
-        }
-        if (cacheObsProps.containsKey(filter)) {
-            // We previously had found nothing. Don't search again.
-            return null;
-        }
-        Query query = service.query(mdl11.etObservedProperty).filter(filter);
-        EntitySet streams = query.list();
-        if (streams.size() > 1) {
-            LOGGER.error("Found incorrect number of ObservedProperties: {} for filter: {}", streams.size(), filter);
-            throw new ImportException("Found incorrect number of ObservedProperties: " + streams.size() + " for filter: " + filter);
-        } else if (!streams.isEmpty()) {
-            o = streams.iterator().next();
-            LOGGER.debug("Found {} for filter {}.", o, filter);
-        }
-        if (o == null) {
-            LOGGER.error("Found no ObservedProperties for filter: {}.", filter);
-            errorLog.addError("ObsProp not found");
-        }
-        cacheObsProps.put(filter, o);
-        return o;
+    public Entity getUFoiFor(Tuple record, ErrorLog errorLog) throws ImportException {
+        return getEntityFor(record, etFeature, cacheFeatures, generatorUFoi, null, errorLog);
+    }
+
+    public Entity getSensorFor(Tuple record, ErrorLog errorLog) throws ImportException {
+        return getEntityFor(record, etSensor, cacheSensors, generatorSensor, filterSensor, errorLog);
+    }
+
+    public Entity getObsPropFor(Tuple record, ErrorLog errorLog) throws ImportException {
+        return getEntityFor(record, etObsProp, cacheObsProps, generatorObsProp, filterObsProp, errorLog);
     }
 
 }

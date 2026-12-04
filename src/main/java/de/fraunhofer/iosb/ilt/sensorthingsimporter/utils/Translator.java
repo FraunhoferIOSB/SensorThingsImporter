@@ -155,6 +155,9 @@ public class Translator extends AbstractConfigurable<Void, Void> {
     }
 
     public static String fillTemplate(String template, Tuple record, StringType targetType) {
+        if (isNullOrEmpty(template)) {
+            return null;
+        }
         if (record.isMapped(template)) {
             return record.getString(template);
         }
