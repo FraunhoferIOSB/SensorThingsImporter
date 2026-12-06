@@ -150,6 +150,9 @@ public class FXMLController implements Initializable {
 
     private void saveToFile(JsonElement json, String title) {
         String config = new GsonBuilder().setPrettyPrinting().create().toJson(json);
+        if (!config.endsWith("\n")) {
+            config += '\n';
+        }
         fileChooser.setTitle(title);
         if (openedFile != null) {
             fileChooser.setInitialDirectory(openedFile.getParentFile());
