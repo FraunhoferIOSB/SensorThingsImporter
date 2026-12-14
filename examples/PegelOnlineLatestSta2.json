@@ -59,7 +59,7 @@
                     "templateName": "{longname}",
                     "templateDescription": "{longname} at {parent/longname}",
                     "templateDefinition": "{defColumn}",
-                    "templateProperties": "{\n  \"shortname\": \"{shortname}\",\n  \"gaugeZero\": {gaugeZero}\n}",
+                    "templateProperties": "{\n  \"shortname\": \"{shortname}\",\n  \"gaugeZero\": {gaugeZero},\n  \"license\": {\n    \"name\": \"DL-DE-\u003eZero-2.0\",\n    \"href\": \"https://www.govdata.de/dl-de/zero-2-0\"\n  }\n}",
                     "templateUomName": "{unit}",
                     "templateUomSymbol": "{unit}",
                     "templateUomDef": "{unit}",
